@@ -1,17 +1,33 @@
 """Layer 3 — Validation Layer: LLM Q&A via Groq, sentiment classification, theme extraction."""
 
-from groq import Groq
+from groq import (
+    APIConnectionError,
+    APITimeoutError,
+    Groq,
+    InternalServerError,
+    RateLimitError,
+)
 from transformers import pipeline
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.cluster import KMeans
 
-from config import GROQ_API_KEY, GROQ_MODEL
+from config import GROQ_API_KEY, GROQ_MAX_RETRIES, GROQ_MODEL, GROQ_TIMEOUT_SECONDS
 from exceptions import AnalysisError
 
 if not GROQ_API_KEY:
     raise EnvironmentError("GROQ_API_KEY is not set. Add it to your .env file.")
 
-_groq_client = Groq(api_key=GROQ_API_KEY)
+# The Groq SDK already retries these transient errors internally with
+# exponential backoff (max_retries) before raising — we just need to give
+# it a sane retry budget and a timeout so a stalled connection can't hang
+# a request indefinitely.
+_groq_client = Groq(
+    api_key=GROQ_API_KEY,
+    timeout=GROQ_TIMEOUT_SECONDS,
+    max_retries=GROQ_MAX_RETRIES,
+)
+
+_TRANSIENT_GROQ_ERRORS = (APIConnectionError, APITimeoutError, RateLimitError, InternalServerError)
 
 _sentiment_pipeline = pipeline(
     "sentiment-analysis",
@@ -48,6 +64,10 @@ def generate_answer(prompt: str) -> str:
             temperature=0.2,
         )
         return response.choices[0].message.content.strip()
+    except _TRANSIENT_GROQ_ERRORS as exc:
+        raise AnalysisError(
+            f"Groq is temporarily unavailable after {GROQ_MAX_RETRIES} retries: {exc}"
+        ) from exc
     except Exception as exc:
         raise AnalysisError(f"Groq answer generation failed: {exc}") from exc
 

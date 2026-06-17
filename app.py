@@ -1,7 +1,9 @@
 """Production FastAPI server for review-analyzer."""
 
+import collections
 import concurrent.futures
 import logging
+import threading
 import time
 import warnings
 from contextlib import asynccontextmanager
@@ -13,8 +15,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
+import cache
+from config import ALLOWED_ORIGINS, API_KEY, RATE_LIMIT_PER_MINUTE
 from exceptions import AnalysisError, FetchError, RetrievalError, StorageError
 
 logging.basicConfig(
@@ -46,10 +50,44 @@ app = FastAPI(
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,  # empty by default: bundled web UI is same-origin
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+
+if not API_KEY:
+    logger.warning(
+        "API_KEY is not set — /api/* routes are unauthenticated. "
+        "Set API_KEY in .env before exposing this server publicly."
+    )
+
+_PUBLIC_PATHS = {"/", "/api/health"}
+_rate_buckets: dict[str, collections.deque] = collections.defaultdict(collections.deque)
+_rate_lock = threading.Lock()
+
+
+@app.middleware("http")
+async def security_middleware(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/static") or path in _PUBLIC_PATHS:
+        return await call_next(request)
+
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    with _rate_lock:
+        bucket = _rate_buckets[client_ip]
+        while bucket and now - bucket[0] > 60:
+            bucket.popleft()
+        if len(bucket) >= RATE_LIMIT_PER_MINUTE:
+            return JSONResponse(
+                status_code=429, content={"detail": "Rate limit exceeded. Try again shortly."}
+            )
+        bucket.append(now)
+
+    if API_KEY and request.headers.get("X-API-Key") != API_KEY:
+        return JSONResponse(status_code=401, content={"detail": "Missing or invalid API key."})
+
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -73,9 +111,9 @@ app.mount("/static", StaticFiles(directory="web"), name="static")
 # ── Request / Response models ─────────────────────────────────────────────────
 
 class IngestRequest(BaseModel):
-    business: str
-    location: str
-    limit: int = 50
+    business: str = Field(max_length=200)
+    location: str = Field(max_length=200)
+    limit: int = Field(default=50, ge=1, le=500)
     file: str | None = None
 
     @field_validator("business", "location")
@@ -85,11 +123,20 @@ class IngestRequest(BaseModel):
             raise ValueError("Field must not be empty.")
         return v.strip()
 
+    @field_validator("file")
+    @classmethod
+    def safe_filename(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        if "/" in v or "\\" in v or ".." in v:
+            raise ValueError("file must be a bare filename within the project directory.")
+        return v
+
 
 class AskRequest(BaseModel):
-    business: str
-    location: str
-    query: str
+    business: str = Field(max_length=200)
+    location: str = Field(max_length=200)
+    query: str = Field(max_length=1000)
 
     @field_validator("business", "location", "query")
     @classmethod
@@ -100,20 +147,22 @@ class AskRequest(BaseModel):
 
 
 class AnalyzeRequest(BaseModel):
-    business: str
-    location: str
+    business: str = Field(max_length=200)
+    location: str = Field(max_length=200)
 
 
 class CompareRequest(BaseModel):
     businesses: list[str]
-    location: str
-    query: str
+    location: str = Field(max_length=200)
+    query: str = Field(max_length=1000)
 
     @field_validator("businesses")
     @classmethod
     def exactly_two(cls, v: list[str]) -> list[str]:
         if len(v) != 2:
             raise ValueError("Exactly 2 businesses required.")
+        if any(not b.strip() or len(b) > 200 for b in v):
+            raise ValueError("Business names must be non-empty and under 200 characters.")
         return v
 
 
@@ -192,6 +241,7 @@ def api_ingest(req: IngestRequest) -> dict:
     except StorageError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
+    cache.invalidate_business(req.business)
     logger.info("Ingested %d reviews for '%s'", len(reviews), req.business)
     return {"status": "ok", "count": len(reviews), "business": req.business}
 
@@ -205,6 +255,10 @@ def api_ask(req: AskRequest) -> dict:
     from layer3.analyzer import classify_sentiment, extract_themes, generate_answer
     from layer3.validator import validate_answer
 
+    cached = cache.get(req.business, req.query)
+    if cached is not None:
+        return {**cached, "cached": True}
+
     try:
         retrieved = retrieve(req.query, req.business, top_k=5)
     except RetrievalError as exc:
@@ -215,7 +269,7 @@ def api_ask(req: AskRequest) -> dict:
     try:
         answer = generate_answer(prompt)
     except AnalysisError as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+        raise HTTPException(status_code=502, detail=str(exc))
 
     validated = validate_answer(answer, retrieved)
     validated["source_ids"] = source_ids
@@ -228,7 +282,7 @@ def api_ask(req: AskRequest) -> dict:
     except AnalysisError:
         themes = {}
 
-    return {
+    result = {
         "answer": validated["answer"],
         "confidence": validated["confidence"],
         "grounded": validated["grounded"],
@@ -237,6 +291,8 @@ def api_ask(req: AskRequest) -> dict:
         "sentiment_breakdown": _sentiment_counts(sentiments),
         "themes": themes,
     }
+    cache.set(req.business, req.query, result)
+    return {**result, "cached": False}
 
 
 @app.post("/api/analyze")
@@ -283,6 +339,10 @@ def _run_pipeline(business: str, location: str, query: str) -> dict:
     from layer3.analyzer import classify_sentiment, extract_themes, generate_answer
     from layer3.validator import validate_answer
 
+    cached = cache.get(business, query)
+    if cached is not None:
+        return {**cached, "name": business}
+
     retrieved = retrieve(query, business, top_k=5)
     prompt, source_ids = build_prompt(query, retrieved)
     answer = generate_answer(prompt)
@@ -294,8 +354,7 @@ def _run_pipeline(business: str, location: str, query: str) -> dict:
         themes = extract_themes(history) if len(history) >= 3 else {}
     except AnalysisError:
         themes = {}
-    return {
-        "name": business,
+    result = {
         "answer": validated["answer"],
         "confidence": validated["confidence"],
         "grounded": validated["grounded"],
@@ -304,6 +363,8 @@ def _run_pipeline(business: str, location: str, query: str) -> dict:
         "sentiment_breakdown": _sentiment_counts(sentiments),
         "themes": themes,
     }
+    cache.set(business, query, result)
+    return {**result, "name": business}
 
 
 @app.post("/api/compare")
