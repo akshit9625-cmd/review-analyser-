@@ -2,18 +2,20 @@
 
 import collections
 import concurrent.futures
+import json
 import logging
 import threading
 import time
 import warnings
 from contextlib import asynccontextmanager
+from typing import Literal
 
 warnings.filterwarnings("ignore")
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
@@ -110,6 +112,14 @@ app.mount("/static", StaticFiles(directory="web"), name="static")
 
 # ── Request / Response models ─────────────────────────────────────────────────
 
+def _safe_filename(v: str | None) -> str | None:
+    if v is None:
+        return v
+    if "/" in v or "\\" in v or ".." in v:
+        raise ValueError("file must be a bare filename within the project directory.")
+    return v
+
+
 class IngestRequest(BaseModel):
     business: str = Field(max_length=200)
     location: str = Field(max_length=200)
@@ -126,17 +136,44 @@ class IngestRequest(BaseModel):
     @field_validator("file")
     @classmethod
     def safe_filename(cls, v: str | None) -> str | None:
-        if v is None:
-            return v
-        if "/" in v or "\\" in v or ".." in v:
-            raise ValueError("file must be a bare filename within the project directory.")
-        return v
+        return _safe_filename(v)
+
+
+class LiveIngestRequest(BaseModel):
+    query: str = Field(max_length=200)
+    limit: int = Field(default=100, ge=1, le=500)
+
+    @field_validator("query")
+    @classmethod
+    def not_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("Field must not be empty.")
+        return v.strip()
 
 
 class AskRequest(BaseModel):
     business: str = Field(max_length=200)
     location: str = Field(max_length=200)
     query: str = Field(max_length=1000)
+
+    @field_validator("business", "location", "query")
+    @classmethod
+    def not_empty(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("Field must not be empty.")
+        return v.strip()
+
+
+class ChatTurn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(max_length=2000)
+
+
+class AskStreamRequest(BaseModel):
+    business: str = Field(max_length=200)
+    location: str = Field(max_length=200)
+    query: str = Field(max_length=1000)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=20)
 
     @field_validator("business", "location", "query")
     @classmethod
@@ -196,8 +233,23 @@ def _build_sources(retrieved: list[dict], sentiments: list[dict]) -> list[dict]:
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 @app.get("/", include_in_schema=False)
-def root() -> FileResponse:
-    return FileResponse("web/index.html")
+def root() -> HTMLResponse:
+    """Serve the web UI with the API key injected server-side at request
+    time, so the secret never has to live in any built JS bundle.
+
+    Injected as the first thing in <head> rather than matched against a
+    specific script tag: the frontend is a Vite build with hashed,
+    content-addressed filenames (e.g. assets/index-Cx9f2a1b.js), so there's
+    no stable tag to string-replace against. This is safe regardless of
+    bundle structure — module scripts always defer execution until after
+    the document has parsed, so an inline script earlier in <head> always
+    runs first.
+    """
+    with open("web/index.html") as f:
+        html = f.read()
+    key_literal = "null" if API_KEY is None else repr(API_KEY)
+    injected = f"<script>window.__API_KEY__={key_literal};</script>"
+    return HTMLResponse(html.replace("<head>", f"<head>{injected}", 1))
 
 
 @app.get("/api/health")
@@ -222,6 +274,32 @@ def api_businesses() -> dict:
         return {"businesses": []}
 
 
+@app.get("/api/csv-files")
+def api_csv_files() -> dict:
+    """List CSV files in the project root available to ingest from."""
+    from pathlib import Path
+    files = sorted(p.name for p in Path(".").glob("*.csv"))
+    return {"files": files}
+
+
+@app.get("/api/csv-businesses")
+def api_csv_businesses(file: str | None = None) -> dict:
+    """List distinct business_name values (with review counts) in a CSV file,
+    so the UI can offer autocomplete instead of requiring exact strings."""
+    from layer1.fetcher import list_businesses
+
+    try:
+        file = _safe_filename(file)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    try:
+        businesses = list_businesses(file)
+    except FetchError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {"businesses": businesses}
+
+
 @app.post("/api/ingest")
 def api_ingest(req: IngestRequest) -> dict:
     """Load reviews from CSV and store in SQLite + ChromaDB."""
@@ -244,6 +322,31 @@ def api_ingest(req: IngestRequest) -> dict:
     cache.invalidate_business(req.business)
     logger.info("Ingested %d reviews for '%s'", len(reviews), req.business)
     return {"status": "ok", "count": len(reviews), "business": req.business}
+
+
+@app.post("/api/ingest/live")
+def api_ingest_live(req: LiveIngestRequest) -> dict:
+    """Resolve a free-text game name to a real Steam listing and ingest its
+    live reviews — no pre-existing file needed."""
+    from layer1.embedder import embed_texts
+    from layer1.fetcher import fetch_steam_reviews
+    from layer1.storage import save_reviews
+
+    try:
+        business, reviews = fetch_steam_reviews(req.query, req.limit)
+    except FetchError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    embeddings = embed_texts([r["text"] for r in reviews])
+
+    try:
+        save_reviews(reviews, embeddings)
+    except StorageError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+    cache.invalidate_business(business)
+    logger.info("Live-ingested %d Steam reviews for '%s'", len(reviews), business)
+    return {"status": "ok", "count": len(reviews), "business": business}
 
 
 @app.post("/api/ask")
@@ -293,6 +396,71 @@ def api_ask(req: AskRequest) -> dict:
     }
     cache.set(req.business, req.query, result)
     return {**result, "cached": False}
+
+
+@app.post("/api/ask/stream")
+def api_ask_stream(req: AskStreamRequest) -> StreamingResponse:
+    """Conversational RAG pipeline: retrieve → stream tokens → finalize.
+
+    Streams newline-delimited JSON events:
+      {"type": "token", "text": "..."}   — one per generated chunk
+      {"type": "done", ...}              — final answer + confidence/sources/sentiment/themes
+      {"type": "error", "detail": "..."} — on failure
+
+    Unlike /api/ask, this carries `history` (prior turns in the chat) into
+    the prompt so follow-up questions have context, and isn't cached —
+    answers depend on conversation state, not just (business, query).
+    """
+    from layer1.storage import load_history
+    from layer2.context_builder import build_messages
+    from layer2.retriever import retrieve
+    from layer3.analyzer import classify_sentiment, extract_themes, stream_chat
+    from layer3.validator import validate_answer
+
+    try:
+        retrieved = retrieve(req.query, req.business, top_k=5)
+    except RetrievalError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    history_dicts = [{"role": t.role, "content": t.content} for t in req.history]
+    messages, _source_ids = build_messages(req.query, retrieved, history_dicts)
+
+    def event_stream():
+        chunks: list[str] = []
+        try:
+            for token in stream_chat(messages):
+                chunks.append(token)
+                yield json.dumps({"type": "token", "text": token}) + "\n"
+        except AnalysisError as exc:
+            yield json.dumps({"type": "error", "detail": str(exc)}) + "\n"
+            return
+
+        answer = "".join(chunks).strip()
+        validated = validate_answer(answer, retrieved)
+
+        try:
+            sentiments = classify_sentiment(retrieved)
+        except AnalysisError:
+            sentiments = retrieved
+
+        biz_history = load_history(req.business)
+        try:
+            themes = extract_themes(biz_history) if len(biz_history) >= 3 else {}
+        except AnalysisError:
+            themes = {}
+
+        yield json.dumps({
+            "type": "done",
+            "answer": validated["answer"],
+            "confidence": validated["confidence"],
+            "grounded": validated["grounded"],
+            "warning": validated["warning"],
+            "sources": _build_sources(retrieved, sentiments),
+            "sentiment_breakdown": _sentiment_counts(sentiments),
+            "themes": themes,
+        }) + "\n"
+
+    return StreamingResponse(event_stream(), media_type="application/x-ndjson")
 
 
 @app.post("/api/analyze")

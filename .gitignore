@@ -19,6 +19,13 @@ venv/
 .venv/
 env/
 
+# Frontend (React + Vite, source in frontend/, built into web/ — see
+# frontend/README or the main README's "Frontend" section)
+frontend/node_modules/
+frontend/dist/
+frontend/coverage/
+frontend/*.local
+
 # Data & vector stores (generated at runtime)
 *.db
 *.db-shm

@@ -268,7 +268,7 @@ def main() -> None:
     p_ingest.add_argument("--location", required=True, help="Location (e.g. 'New York, NY').")
     p_ingest.add_argument(
         "--file", default=None,
-        help="Path to CSV file (default: reviews.csv in project root)."
+        help="Path to CSV file (default: amazon_reviews.csv in project root)."
     )
     p_ingest.add_argument("--limit", type=int, default=50, help="Max reviews to load (default 50).")
     p_ingest.set_defaults(func=cmd_ingest)

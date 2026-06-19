@@ -72,6 +72,38 @@ def generate_answer(prompt: str) -> str:
         raise AnalysisError(f"Groq answer generation failed: {exc}") from exc
 
 
+def stream_chat(messages: list[dict]):
+    """Stream a chat completion from Groq token-by-token.
+
+    Args:
+        messages: Chat-style message list (from context_builder.build_messages).
+
+    Yields:
+        Successive text chunks as they arrive from the model.
+
+    Raises:
+        AnalysisError: If the Groq API call fails.
+    """
+    try:
+        stream = _groq_client.chat.completions.create(
+            model=GROQ_MODEL,
+            messages=messages,
+            max_tokens=300,
+            temperature=0.2,
+            stream=True,
+        )
+        for chunk in stream:
+            delta = chunk.choices[0].delta.content
+            if delta:
+                yield delta
+    except _TRANSIENT_GROQ_ERRORS as exc:
+        raise AnalysisError(
+            f"Groq is temporarily unavailable after {GROQ_MAX_RETRIES} retries: {exc}"
+        ) from exc
+    except Exception as exc:
+        raise AnalysisError(f"Groq answer generation failed: {exc}") from exc
+
+
 def classify_sentiment(reviews: list[dict]) -> list[dict]:
     """Add sentiment and sentiment_score fields to each review dict.
 

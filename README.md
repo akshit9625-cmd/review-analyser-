@@ -141,6 +141,31 @@ CHROMA_PATH=/tmp/my_chroma
 uvicorn app:app --host 0.0.0.0 --port 8000
 ```
 
+### Frontend
+
+The web UI is a React + TypeScript + Vite app in `frontend/`, built into
+`web/` (which `app.py` serves directly — `GET /` serves `web/index.html`,
+static assets are mounted at `/static`). It is **not** built automatically;
+build it before starting the server, and rebuild after frontend changes:
+
+```bash
+cd frontend
+npm install        # first time only
+npm run build       # outputs into ../web — overwrites it
+```
+
+`web/` is gitignored as a build artifact (see `frontend/`'s own
+`package.json`/`vite.config.ts` for the toolchain: React 19, Tailwind v4,
+Vitest + React Testing Library). Other useful commands from `frontend/`:
+
+| Command | Purpose |
+|---|---|
+| `npm run dev` | Vite dev server with HMR, for iterating on the UI (proxy `/api/*` to a running `uvicorn` instance, or just rebuild + reload) |
+| `npm run build` | Type-check (`tsc -b`) then production build into `../web` |
+| `npm run lint` | ESLint (includes React Hooks correctness rules and Fast Refresh boundary checks) |
+| `npm test` | Run the Vitest suite once |
+| `npm run test:watch` | Vitest in watch mode |
+
 ### Reliability
 
 - Groq calls use the SDK's built-in retry/backoff (`GROQ_MAX_RETRIES`, default 3)
